@@ -1,5 +1,3 @@
-version: '3.8'
-
 services:
   api:
     build: ./backend
@@ -9,6 +7,10 @@ services:
       OPENAI_BASE_URL: http://host.docker.internal:9090/v1
       OPENAI_API_KEY: EMPTY
       VISION_MODEL: qwen2-vl-7b-instruct-gptq-int4
+      # 图像解析超时（秒）：防止单张图片解析卡死，给足 5 分钟
+      REQUEST_TIMEOUT: 300
+      # Markdown整理超时（秒）：全文档整理非常耗时，设置为 1 小时 (3600秒) 以确保慢速模型也能完成
+      POSTPROCESS_TIMEOUT: 3600
     extra_hosts:
       - "host.docker.internal:host-gateway"
 

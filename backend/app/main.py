@@ -207,6 +207,61 @@ def merge_python_fences(markdown: str) -> str:
     return "\n".join(out)
 
 
+async def describe_image_async(
+    image_bytes: bytes,
+    content_type: str,
+    cache: Dict[str, str],
+    cache_key: str,
+    client: OpenAI,
+    vision_model: str,
+    prompt: str,
+    semaphore: asyncio.Semaphore,
+    emit: Optional[Callable[[str, Dict], None]] = None,
+    stats: Optional[Dict] = None,
+) -> str:
+    """Use the vision model to describe an image; cache repeated embeds to save calls. (Async version)"""
+    if cache_key in cache:
+        return cache[cache_key]
+
+    data_url = f"data:{content_type};base64,{base64.b64encode(image_bytes).decode('utf-8')}"
+    start = time.perf_counter()
+    
+    async with semaphore:
+        try:
+            # Use asyncio.to_thread to run the sync blocking call in a thread
+            response = await asyncio.to_thread(
+                client.chat.completions.create,
+                model=vision_model,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": prompt,
+                            },
+                            {"type": "image_url", "image_url": {"url": data_url}},
+                        ],
+                    }
+                ],
+            )
+            description = response.choices[0].message.content.strip()
+            duration = time.perf_counter() - start
+            if stats is not None:
+                stats["images"] = stats.get("images", 0) + 1
+                stats["image_time"] = stats.get("image_time", 0) + duration
+            if emit:
+                emit("image_done", {"embed": cache_key, "ms": int(duration * 1000)})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("图像描述失败 (模型=%s)", vision_model)
+            description = f"图像描述失败：{exc}"
+            if emit:
+                emit("image_error", {"embed": cache_key, "error": str(exc)})
+
+    cache[cache_key] = description
+    return description
+
+
 def describe_image(
     image_bytes: bytes,
     content_type: str,
@@ -400,7 +455,7 @@ def render_table(
     return "\n".join(md_lines)
 
 
-def docx_to_markdown(
+async def docx_to_markdown(
     doc_path: str,
     vision_client: OpenAI,
     vision_model: str,
@@ -412,12 +467,54 @@ def docx_to_markdown(
     post_timeout: float = 30.0,
     raise_on_post_error: bool = True,
 ) -> Tuple[str, str, Dict[str, float]]:
-    """Parse a .docx file, convert text and image understanding into Markdown."""
+    """Parse a .docx file, convert text and image understanding into Markdown. (Async)"""
     document = load_docx(doc_path)
     image_cache: Dict[str, str] = {}
-    md_lines: List[str] = []
     stats: Dict[str, float] = {}
 
+    # 1. Scan document to collect all unique images first
+    unique_images = {}  # embed_key -> (bytes, content_type)
+    
+    # Helper to scan recursive structures
+    def scan_images_recursive(parent):
+        for child in iter_block_items(parent):
+            if isinstance(child, Paragraph):
+                for run in child.runs:
+                    for img_bytes, ctype, embed in extract_image_from_run(run):
+                        if embed not in unique_images:
+                            unique_images[embed] = (img_bytes, ctype)
+            elif isinstance(child, Table):
+                for row in child.rows:
+                    for cell in row.cells:
+                        scan_images_recursive(cell)
+
+    scan_images_recursive(document)
+
+    # 2. Process images concurrently with semaphore
+    if unique_images:
+        # Concurrency limit (default 3)
+        sem = asyncio.Semaphore(3)
+        tasks = []
+        for embed_key, (img_bytes, ctype) in unique_images.items():
+            tasks.append(
+                describe_image_async(
+                    img_bytes,
+                    ctype,
+                    image_cache,
+                    embed_key,
+                    vision_client,
+                    vision_model,
+                    vision_prompt,
+                    sem,
+                    emit,
+                    stats
+                )
+            )
+        if tasks:
+            await asyncio.gather(*tasks)
+
+    # 3. Render markdown (now using populated cache, so describe_image is instant)
+    md_lines: List[str] = []
     for block in iter_block_items(document):
         if isinstance(block, Paragraph):
             md_lines.extend(
@@ -435,9 +532,14 @@ def docx_to_markdown(
             "postprocess_start",
             {"model": post_model, "base_url": str(getattr(post_client, "base_url", ""))},
         )
+    
+    # Start timing post-processing
     t_post = time.perf_counter()
+    
     try:
-        post = postprocess_markdown(
+        # Run post-processing in thread to avoid blocking event loop
+        post = await asyncio.to_thread(
+            postprocess_markdown,
             fenced_md,
             post_client,
             post_model,
@@ -453,7 +555,14 @@ def docx_to_markdown(
         if raise_on_post_error:
             raise
         post = fenced_md
-    stats["post_ms"] = stats.get("post_ms", 0) + (time.perf_counter() - t_post) * 1000
+        
+    # Calculate post-processing duration
+    post_duration = (time.perf_counter() - t_post) * 1000
+    stats["post_ms"] = stats.get("post_ms", 0) + post_duration
+    
+    # Log the duration explicitly
+    logger.info("Markdown 整理耗时: %.2fms (模型: %s)", post_duration, post_model)
+
     post = merge_python_fences(post)
     if emit:
         emit(
@@ -517,7 +626,7 @@ async def convert_docx(
     postprocess_runtime = postprocess_prompt or settings.postprocess_prompt
 
     try:
-        markdown, raw_markdown, _stats = docx_to_markdown(
+        markdown, raw_markdown, _stats = await docx_to_markdown(
             tmp_path,
             vision_client,
             vision_model_runtime,
@@ -605,8 +714,7 @@ async def convert_stream(
 
         async def worker():
             try:
-                result = await asyncio.to_thread(
-                    docx_to_markdown,
+                result = await docx_to_markdown(
                     tmp_path,
                     vision_client,
                     vision_model_runtime,

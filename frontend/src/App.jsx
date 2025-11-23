@@ -396,34 +396,50 @@ export default function App() {
               <h2>HTML 预览</h2>
             </div>
             <div className="panel-actions">
-              <select
-                value={renderSource}
-                onChange={(e) => setRenderSource(e.target.value)}
-                disabled={!markdown && !rawMarkdown}
+              <button
+                onClick={() => {
+                  setRenderSource('final')
+                  // 由于 react state 异步，这里直接用 'final' 逻辑调用
+                  if (markdown) {
+                    appendLog('渲染 HTML 预览（整理后）…')
+                    setTimeout(async () => {
+                      try {
+                        const html = await marked.parse(markdown || '')
+                        setRenderedHtml(html)
+                        setHasRendered(true)
+                        appendLog('预览完成')
+                      } catch (e) {
+                        appendLog(`预览失败: ${e.message}`)
+                      }
+                    }, 0)
+                  }
+                }}
+                disabled={!markdown}
               >
-                <option value="final">整理后</option>
-                <option value="raw">未整理</option>
-              </select>
-              <button onClick={renderHtml} disabled={!markdown && !rawMarkdown}>
-                渲染 HTML
+                渲染 HTML (整理后)
               </button>
               <button
-                onClick={() => copyMd(renderSource === 'raw' ? rawMarkdown : markdown)}
-                disabled={!markdown && !rawMarkdown}
+                onClick={() => {
+                  setRenderSource('raw')
+                  if (rawMarkdown) {
+                    appendLog('渲染 HTML 预览（未整理）…')
+                    setTimeout(async () => {
+                      try {
+                        const html = await marked.parse(rawMarkdown || '')
+                        setRenderedHtml(html)
+                        setHasRendered(true)
+                        appendLog('预览完成')
+                      } catch (e) {
+                        appendLog(`预览失败: ${e.message}`)
+                      }
+                    }, 0)
+                  }
+                }}
+                disabled={!rawMarkdown}
               >
-                复制 {renderSource === 'raw' ? '未整理' : '整理后'}
+                渲染 HTML (未整理)
               </button>
-              <button
-                onClick={() =>
-                  downloadMd(
-                    renderSource === 'raw' ? rawMarkdown : markdown,
-                    renderSource === 'raw' ? '-raw.md' : '.md'
-                  )
-                }
-                disabled={!markdown && !rawMarkdown}
-              >
-                下载 {renderSource === 'raw' ? '未整理' : '整理后'}
-              </button>
+
               <button onClick={() => downloadMd(rawMarkdown, '-raw.md')} disabled={!rawMarkdown}>
                 下载未整理
               </button>
