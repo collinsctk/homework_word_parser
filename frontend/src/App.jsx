@@ -4,28 +4,45 @@ import { marked } from 'marked'
 // 默认后台转换接口（同源反代），默认 LLM Base URL（OpenAI Chat Completions 兼容）
 const DEFAULT_BACKEND_URL = import.meta.env.VITE_API_BASE || `${window.location.origin}/api`
 const DEFAULT_LLM_BASE = import.meta.env.VITE_LLM_BASE || 'http://host.docker.internal:9090/v1'
+const defaultConfig = {
+  llmBaseUrl: DEFAULT_LLM_BASE, // 兼容旧字段；初始化时同步到 image/post
+  apiKey: '',
+  model: 'qwen2-vl-7b-instruct-gptq-int4',
+  imageBaseUrl: DEFAULT_LLM_BASE,
+  imageApiKey: '',
+  imageModel: 'qwen2-vl-7b-instruct-gptq-int4',
+  postBaseUrl: DEFAULT_LLM_BASE,
+  postApiKey: '',
+  postModel: 'qwen2-vl-7b-instruct-gptq-int4',
+  imagePrompt:
+    '这是一份Python作业中键入的图片。\n1. 如果有Python代码，务必精确提取代码内容，并用如下markdown格式返回代码：\n```python\n<提取的代码内容>\n```\n2. 如果图片是执行效果，请用文字精确描述图片，为作业判断提供依据。',
+  postprocessPrompt:
+    '最后整理 markdown 格式，不改动任何内容，仅做格式规范和代码块整洁。规则：1) 保持语义和顺序；2) 修正 Markdown 标题/列表/表格；3) 代码块按语言加围栏：Python 用 ```python```，HTML 用 ```html```，其他用 ```text```；4) 认真判断代码段边界，不要因为单个空行就结束代码块；结合上下文成段；5) 不修改代码内容；6) 保留图片描述；7) 输出纯 Markdown；8) 绝不要把本来连续的代码拆成多个 fenced 块（即使存在空行/注释/缩进），同一段保持一个 ```python``` 包裹；输出前做自检（cov）：是否有不必要的多次开关 fenced，若有请合并。',
+}
 
 export default function App() {
   const [file, setFile] = useState(null)
   const [markdown, setMarkdown] = useState('')
+  const [rawMarkdown, setRawMarkdown] = useState('')
   const [renderedHtml, setRenderedHtml] = useState('')
+  const [hasRendered, setHasRendered] = useState(false)
+  const [renderSource, setRenderSource] = useState('final')
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
   const [savedMsg, setSavedMsg] = useState('')
   const [logs, setLogs] = useState([])
   const [config, setConfig] = useState(() => {
     const stored = localStorage.getItem('docx-md-config')
-    return (
-      (stored && JSON.parse(stored)) || {
-        llmBaseUrl: DEFAULT_LLM_BASE, // OpenAI Chat Completions 兼容地址
-        apiKey: '',
-        model: 'qwen2-vl-7b-instruct-gptq-int4',
-        imagePrompt:
-          '这是一份Python作业中键入的图片。\n1. 如果有Python代码，务必精确提取代码内容，并用如下markdown格式返回代码：\n```python\n<提取的代码内容>\n```\n2. 如果图片是执行效果，请用文字精确描述图片，为作业判断提供依据。',
-        postprocessPrompt:
-          '最后整理 markdown 格式，不改动任何内容，仅做格式规范和代码块整洁。规则：1) 保持语义和顺序；2) 修正 Markdown 标题/列表/表格；3) 代码块按语言加围栏：Python 用 ```python```，HTML 用 ```html```，其他用 ```text```；4) 认真判断代码段边界，不要因为单个空行就结束代码块；结合上下文成段；5) 不修改代码内容；6) 保留图片描述；7) 输出纯 Markdown。',
-      }
-    )
+    const parsed = (stored && JSON.parse(stored)) || {}
+    // 兼容旧字段：如果没有拆分的字段，用旧值填充
+    const merged = { ...defaultConfig, ...parsed }
+    merged.imageBaseUrl = merged.imageBaseUrl || merged.llmBaseUrl || DEFAULT_LLM_BASE
+    merged.postBaseUrl = merged.postBaseUrl || merged.llmBaseUrl || DEFAULT_LLM_BASE
+    merged.imageApiKey = merged.imageApiKey || merged.apiKey || ''
+    merged.postApiKey = merged.postApiKey || merged.apiKey || ''
+    merged.imageModel = merged.imageModel || merged.model || defaultConfig.imageModel
+    merged.postModel = merged.postModel || merged.model || defaultConfig.postModel
+    return merged
   })
 
   const saveConfig = (next) => {
@@ -69,21 +86,44 @@ export default function App() {
       setError('请先选择 .docx 文件')
       return
     }
-    if (!config.llmBaseUrl) {
-      setError('请先填写 LLM Base URL')
+    if (!config.imageBaseUrl) {
+      setError('请先填写 图像解析 LLM Base URL')
       return
     }
     setLoading(true)
     setError('')
     setMarkdown('')
+    setRawMarkdown('')
     setRenderedHtml('')
+    setHasRendered(false)
+    setRenderSource('final')
     setLogs([])
     try {
+      appendLog(
+        `图像解析：${config.imageModel || '未填模型'} @ ${config.imageBaseUrl || '未填 URL'} | prompt: ${
+          (config.imagePrompt || '').slice(0, 32) || '无'
+        }...`
+      )
+      appendLog(
+        `Markdown 整理：${config.postModel || '未填模型'} @ ${config.postBaseUrl || '未填 URL'} | prompt: ${
+          (config.postprocessPrompt || '').slice(0, 32) || '无'
+        }...`
+      )
+
       const formData = new FormData()
       formData.append('file', file)
-      formData.append('api_base', config.llmBaseUrl)
-      if (config.apiKey) formData.append('api_key', config.apiKey)
-      if (config.model) formData.append('vision_model', config.model)
+      // 图像解析 LLM
+      formData.append('image_api_base', config.imageBaseUrl)
+      if (config.imageApiKey) formData.append('image_api_key', config.imageApiKey)
+      if (config.imageModel) formData.append('image_model', config.imageModel)
+      // 兼容旧字段
+      formData.append('api_base', config.imageBaseUrl)
+      if (config.imageApiKey) formData.append('api_key', config.imageApiKey)
+      if (config.imageModel) formData.append('vision_model', config.imageModel)
+      // Markdown 整理 LLM
+      if (config.postBaseUrl) formData.append('post_api_base', config.postBaseUrl)
+      if (config.postApiKey) formData.append('post_api_key', config.postApiKey)
+      if (config.postModel) formData.append('post_model', config.postModel)
       if (config.imagePrompt) formData.append('image_prompt', config.imagePrompt)
       if (config.postprocessPrompt) formData.append('postprocess_prompt', config.postprocessPrompt)
 
@@ -131,15 +171,24 @@ export default function App() {
           case 'image_error':
             appendLog(`图像失败 #${payload.embed || ''} · ${payload.error || ''}`)
             break
+          case 'postprocess_start':
+            appendLog(
+              `开始整理：${payload.model || '未填模型'} @ ${payload.base_url || '未填 URL'}`
+            )
+            break
           case 'summary':
-            appendLog(`总结：图片 ${payload.images ?? '?'} 张，耗时 ${payload.image_ms ?? 0} ms`)
+            appendLog(
+              `总结：图片 ${payload.images ?? '?'} 张，耗时 image ${payload.image_ms ?? 0} ms | post ${payload.post_ms ?? 0} ms`
+            )
             break
           case 'done':
             appendLog(
-              `解析完成：图片 ${payload.images ?? '?'} 张，总耗时 ${payload.timing_ms?.total ?? '?'} ms`
+              `解析完成：图片 ${payload.images ?? '?'} 张，总耗时 ${payload.timing_ms?.total ?? '?'} ms（image ${payload.timing_ms?.image_ms ?? 0} ms，post ${payload.timing_ms?.post_ms ?? 0} ms）`
             )
             setMarkdown(payload.markdown || '')
-            setRenderedHtml(marked.parse(payload.markdown || ''))
+            setRawMarkdown(payload.raw_markdown || '')
+            setRenderedHtml('')
+            setHasRendered(false)
             setLoading(false)
             break
           case 'error':
@@ -172,24 +221,35 @@ export default function App() {
     }
   }
 
-  const downloadMd = () => {
-    if (!markdown) return
-    const blob = new Blob([markdown], { type: 'text/markdown' })
+  const downloadMd = (content, suffix) => {
+    if (!content) return
+    const blob = new Blob([content], { type: 'text/markdown' })
     const url = URL.createObjectURL(blob)
     const a = document.createElement('a')
     a.href = url
-    a.download = (file?.name?.replace(/\.docx$/i, '') || 'document') + '.md'
+    a.download = (file?.name?.replace(/\.docx$/i, '') || 'document') + suffix
     a.click()
     URL.revokeObjectURL(url)
   }
 
-  const copyMd = async () => {
-    if (!markdown) return
+  const copyMd = async (content) => {
+    if (!content) return
     try {
-      await navigator.clipboard.writeText(markdown)
+      await navigator.clipboard.writeText(content)
     } catch (err) {
       setError('复制失败，请手动复制')
     }
+  }
+
+  const renderHtml = () => {
+    const targetMd = renderSource === 'raw' ? rawMarkdown : markdown
+    if (!targetMd) return
+    appendLog(`渲染 HTML 预览（${renderSource === 'raw' ? '未整理' : '整理后'}）…`)
+    setTimeout(() => {
+      setRenderedHtml(marked.parse(targetMd || ''))
+      setHasRendered(true)
+      appendLog('预览完成')
+    }, 0)
   }
 
   return (
@@ -224,15 +284,7 @@ export default function App() {
               <button onClick={() => saveConfig({ ...config })}>保存</button>
               <button
                 onClick={() =>
-                  saveConfig({
-                    llmBaseUrl: DEFAULT_LLM_BASE,
-                    apiKey: '',
-                    model: 'qwen2-vl-7b-instruct-gptq-int4',
-                    imagePrompt:
-                      '这是一份Python作业中键入的图片。\n1. 如果有Python代码，务必精确提取代码内容，并用如下markdown格式返回代码：\n```python\n<提取的代码内容>\n```\n2. 如果图片是执行效果，请用文字精确描述图片，为作业判断提供依据。',
-                    postprocessPrompt:
-                      '最后整理 markdown 格式，不改动任何内容，仅做格式规范和代码块整洁。规则：1) 保持语义和顺序；2) 修正 Markdown 标题/列表/表格；3) 代码块按语言加围栏：Python 用 ```python```，HTML 用 ```html```，其他用 ```text```；4) 认真判断代码段边界，不要因为单个空行就结束代码块；结合上下文成段；5) 不修改代码内容；6) 保留图片描述；7) 输出纯 Markdown。',
-                  })
+                  saveConfig({ ...defaultConfig })
                 }
               >
                 重置
@@ -240,67 +292,81 @@ export default function App() {
             </div>
           </div>
           {savedMsg && <div className="save-hint">{savedMsg}</div>}
-          <div className="inline-hint">下方即为当前生效的提示词，修改后可直接保存（右上“保存”写入本地）。</div>
-          <div className="form-grid">
-            <div className="field">
+          <div className="inline-hint">
+            图像解析与 Markdown 整理的 LLM 完全独立：各自有 Base URL / Key / 模型 / 提示词。修改后点击右上“保存”写入本地。
+          </div>
+          <div className="form-stack">
+            <div className="subcard">
               <div className="label-row">
-                <span>LLM Base URL</span>
-                <span className="pill">OpenAI Chat Completions</span>
+                <span>图像解析 LLM（图片 → 描述/代码提取）</span>
+                <span className="pill">OpenAI Chat Completions 兼容</span>
               </div>
-              <input
-                value={config.llmBaseUrl}
-                onChange={(e) => saveConfig({ ...config, llmBaseUrl: e.target.value })}
-                placeholder="http://your-llm-host:port"
-              />
-              <p className="hint-small">填完整 URL，无需补 /v1/chat/completions，后端用 base_url 直连。</p>
+              <div className="triple">
+                <input
+                  value={config.imageBaseUrl}
+                  onChange={(e) => saveConfig({ ...config, imageBaseUrl: e.target.value })}
+                  placeholder="http://your-vision-host:port"
+                />
+                <input
+                  type="password"
+                  value={config.imageApiKey}
+                  onChange={(e) => saveConfig({ ...config, imageApiKey: e.target.value })}
+                  placeholder="API Key（可选）"
+                />
+                <input
+                  value={config.imageModel}
+                  onChange={(e) => saveConfig({ ...config, imageModel: e.target.value })}
+                  placeholder="模型名称"
+                />
+              </div>
+              <p className="hint-small">填完整 Base URL，无需补 /v1/chat/completions。</p>
+              <div className="field full compact">
+                <div className="label-row">
+                  <span>图像提示词（仅用于图片理解）</span>
+                </div>
+                <textarea
+                  rows={3}
+                  value={config.imagePrompt}
+                  onChange={(e) => saveConfig({ ...config, imagePrompt: e.target.value })}
+                />
+              </div>
             </div>
 
-            <div className="field">
+            <div className="subcard">
               <div className="label-row">
-                <span>API Key</span>
-                <span className="pill muted">可选</span>
+                <span>Markdown 整理 LLM（最终格式化）</span>
+                <span className="pill muted">可与上方不同</span>
               </div>
-              <input
-                type="password"
-                value={config.apiKey}
-                onChange={(e) => saveConfig({ ...config, apiKey: e.target.value })}
-                placeholder="本地 vLLM 可为空"
-              />
-            </div>
-
-            <div className="field">
-              <div className="label-row">
-                <span>模型名称</span>
-                <span className="pill muted">显式名称</span>
+              <div className="triple">
+                <input
+                  value={config.postBaseUrl}
+                  onChange={(e) => saveConfig({ ...config, postBaseUrl: e.target.value })}
+                  placeholder="http://your-text-host:port"
+                />
+                <input
+                  type="password"
+                  value={config.postApiKey}
+                  onChange={(e) => saveConfig({ ...config, postApiKey: e.target.value })}
+                  placeholder="API Key（可选）"
+                />
+                <input
+                  value={config.postModel}
+                  onChange={(e) => saveConfig({ ...config, postModel: e.target.value })}
+                  placeholder="模型名称"
+                />
               </div>
-              <input
-                value={config.model}
-                onChange={(e) => saveConfig({ ...config, model: e.target.value })}
-                placeholder="qwen2-vl-7b-instruct-gptq-int4"
-              />
-            </div>
-
-            <div className="field full">
-              <div className="label-row">
-                <span>图像提示词</span>
+              <p className="hint-small">若留空，后端将回落到图像解析的 LLM 配置。</p>
+              <div className="field full compact">
+                <div className="label-row">
+                  <span>Markdown 整理提示词（仅用于最终整理）</span>
+                </div>
+                <textarea
+                  rows={3}
+                  value={config.postprocessPrompt}
+                  onChange={(e) => saveConfig({ ...config, postprocessPrompt: e.target.value })}
+                />
+                <p className="hint-small">用于最终整理 Markdown：不改动内容，只做格式规范和代码块整洁。</p>
               </div>
-              <textarea
-                rows={3}
-                value={config.imagePrompt}
-                onChange={(e) => saveConfig({ ...config, imagePrompt: e.target.value })}
-              />
-            </div>
-
-            <div className="field full">
-              <div className="label-row">
-                <span>Markdown 整理提示词</span>
-              </div>
-              <textarea
-                rows={3}
-                value={config.postprocessPrompt}
-                onChange={(e) => saveConfig({ ...config, postprocessPrompt: e.target.value })}
-              />
-              <p className="hint-small">用于最终整理 Markdown：不改动内容，只做格式规范和代码块整洁。</p>
             </div>
           </div>
         </section>
@@ -330,11 +396,50 @@ export default function App() {
               <h2>HTML 预览</h2>
             </div>
             <div className="panel-actions">
-              <button onClick={copyMd} disabled={!markdown}>复制 Markdown</button>
-              <button onClick={downloadMd} disabled={!markdown}>下载 .md</button>
+              <select
+                value={renderSource}
+                onChange={(e) => setRenderSource(e.target.value)}
+                disabled={!markdown && !rawMarkdown}
+              >
+                <option value="final">整理后</option>
+                <option value="raw">未整理</option>
+              </select>
+              <button onClick={renderHtml} disabled={!markdown && !rawMarkdown}>
+                渲染 HTML
+              </button>
+              <button
+                onClick={() => copyMd(renderSource === 'raw' ? rawMarkdown : markdown)}
+                disabled={!markdown && !rawMarkdown}
+              >
+                复制 {renderSource === 'raw' ? '未整理' : '整理后'}
+              </button>
+              <button
+                onClick={() =>
+                  downloadMd(
+                    renderSource === 'raw' ? rawMarkdown : markdown,
+                    renderSource === 'raw' ? '-raw.md' : '.md'
+                  )
+                }
+                disabled={!markdown && !rawMarkdown}
+              >
+                下载 {renderSource === 'raw' ? '未整理' : '整理后'}
+              </button>
+              <button onClick={() => downloadMd(rawMarkdown, '-raw.md')} disabled={!rawMarkdown}>
+                下载未整理
+              </button>
+              <button onClick={() => downloadMd(markdown, '.md')} disabled={!markdown}>
+                下载整理后
+              </button>
             </div>
           </div>
-          <div className="preview html" dangerouslySetInnerHTML={{ __html: renderedHtml || '<p>等待内容</p>' }} />
+          <div
+            className="preview html"
+            dangerouslySetInnerHTML={{
+              __html:
+                renderedHtml ||
+                `<p>${hasRendered ? '预览为空' : '未渲染，点击右上“渲染 HTML”'}</p>`,
+            }}
+          />
         </section>
       </div>
     </div>

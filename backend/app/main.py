@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import re
+import urllib.parse
 import tempfile
 import time
 from typing import Callable, Dict, List, Optional, Tuple
@@ -26,8 +27,10 @@ class Settings(BaseModel):
     openai_api_key: str = os.getenv("OPENAI_API_KEY", "EMPTY")
     openai_base_url: str = os.getenv("OPENAI_BASE_URL", "http://localhost:9090/v1")
     vision_model: str = os.getenv("VISION_MODEL", "qwen2-vl-7b-instruct-gptq-int4")
+    postprocess_model: str = os.getenv("POSTPROCESS_MODEL", "")
     max_tokens: int = int(os.getenv("VISION_MAX_TOKENS", "256"))
     request_timeout: float = float(os.getenv("REQUEST_TIMEOUT", "60"))
+    postprocess_timeout: float = float(os.getenv("POSTPROCESS_TIMEOUT", "30"))
     image_prompt: str = os.getenv(
         "VISION_PROMPT",
         "这是一份Python作业中键入的图片。\n1. 如果有Python代码，务必精确提取代码内容，并用如下markdown格式返回代码：\n```python\n<提取的代码内容>\n```\n2. 如果图片是执行效果，请用文字精确描述图片，为作业判断提供依据。",
@@ -38,7 +41,9 @@ class Settings(BaseModel):
         "规则：1) 保持语义和顺序；2) 修正 Markdown 标题/列表/表格；"
         "3) 代码块按语言加围栏：Python 用 ```python```，HTML 用 ```html```，其他用 ```text```；"
         "4) 认真判断代码段边界，不要因为单个空行就结束代码块；结合上下文成段；"
-        "5) 不修改代码内容；6) 保留图片描述；7) 输出纯 Markdown。",
+        "5) 不修改代码内容；6) 保留图片描述；7) 输出纯 Markdown；"
+        "8) 绝不要把本来连续的代码拆成多个 fenced 块（即使存在空行/注释/缩进），同一段保持一个 ```python``` 包裹；"
+        "输出前做自检（cov）：是否有不必要的多次开关 fenced，若有请合并。",
     )
 
 
@@ -63,10 +68,20 @@ NSMAP = {
 }
 
 
-def build_client(api_key: Optional[str], base_url: Optional[str]) -> OpenAI:
-    key = api_key or settings.openai_api_key
-    url = base_url or settings.openai_base_url
-    return OpenAI(api_key=key, base_url=url, timeout=settings.request_timeout)
+def build_client(api_key: Optional[str], base_url: Optional[str], timeout: float) -> OpenAI:
+    if not base_url:
+        raise HTTPException(status_code=400, detail="Base URL 不能为空")
+    return OpenAI(api_key=api_key or "EMPTY", base_url=base_url, timeout=timeout)
+
+
+def normalize_url(value: Optional[str], field: str, allow_empty: bool = True) -> Optional[str]:
+    """Return a validated URL or raise; empty allowed when allow_empty=True."""
+    if value is None or (allow_empty and str(value).strip() == ""):
+        return None
+    parsed = urllib.parse.urlparse(value)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise HTTPException(status_code=400, detail=f"{field} 不是合法的 http(s) URL")
+    return value
 
 
 def postprocess_markdown(
@@ -74,6 +89,8 @@ def postprocess_markdown(
     client: OpenAI,
     model: str,
     prompt: str,
+    timeout: float,
+    raise_on_error: bool = True,
 ) -> str:
     """Send markdown to LLM for light formatting without altering meaning."""
     try:
@@ -83,6 +100,7 @@ def postprocess_markdown(
                 {"role": "system", "content": prompt},
                 {"role": "user", "content": markdown},
             ],
+            timeout=timeout,
         )
         cleaned = response.choices[0].message.content.strip()
         # 如果明显变短，回退原文以防误删
@@ -91,6 +109,8 @@ def postprocess_markdown(
         return markdown
     except Exception as exc:  # noqa: BLE001
         logger.exception("Markdown 后处理失败")
+        if raise_on_error:
+            raise
         return markdown
 
 
@@ -151,6 +171,39 @@ def enforce_code_fences(markdown: str) -> str:
             out.append(line)
 
     close_auto()
+    return "\n".join(out)
+
+
+def merge_python_fences(markdown: str) -> str:
+    """Merge consecutive/fragmented ```python fences when code-like lines follow immediately."""
+    lines = markdown.splitlines()
+    out: List[str] = []
+    in_py = False
+    n = len(lines)
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if stripped.startswith("```python"):
+            if not in_py:
+                in_py = True
+                out.append(line)
+            continue
+        if stripped.startswith("```") and in_py:
+            # Look ahead: if next non-empty line is still code-like, skip closing
+            j = idx + 1
+            while j < n and lines[j].strip() == "":
+                j += 1
+            if j < n:
+                next_line = lines[j]
+                if _is_code_like(next_line) or next_line.strip().startswith("#"):
+                    continue
+            in_py = False
+            out.append(line)
+            continue
+        out.append(line)
+
+    if in_py:
+        out.append("```")
+
     return "\n".join(out)
 
 
@@ -349,12 +402,16 @@ def render_table(
 
 def docx_to_markdown(
     doc_path: str,
-    client: OpenAI,
+    vision_client: OpenAI,
     vision_model: str,
-    prompt: str,
+    vision_prompt: str,
+    post_client: OpenAI,
+    post_model: str,
     post_prompt: str,
     emit: Optional[Callable[[str, Dict], None]] = None,
-) -> str:
+    post_timeout: float = 30.0,
+    raise_on_post_error: bool = True,
+) -> Tuple[str, str, Dict[str, float]]:
     """Parse a .docx file, convert text and image understanding into Markdown."""
     document = load_docx(doc_path)
     image_cache: Dict[str, str] = {}
@@ -364,24 +421,55 @@ def docx_to_markdown(
     for block in iter_block_items(document):
         if isinstance(block, Paragraph):
             md_lines.extend(
-                render_paragraph(block, image_cache, client, vision_model, prompt, emit=emit, stats=stats)
+                render_paragraph(block, image_cache, vision_client, vision_model, vision_prompt, emit=emit, stats=stats)
             )
         elif isinstance(block, Table):
             md_lines.append(
-                render_table(block, image_cache, client, vision_model, prompt, emit=emit, stats=stats)
+                render_table(block, image_cache, vision_client, vision_model, vision_prompt, emit=emit, stats=stats)
             )
 
     raw_md = "\n\n".join([line for line in md_lines if line.strip()])
     fenced_md = enforce_code_fences(raw_md)
-    post = postprocess_markdown(fenced_md, client, vision_model, post_prompt)
     if emit:
-        emit("summary", {"images": int(stats.get("images", 0)), "image_ms": int(stats.get("image_time", 0) * 1000)})
+        emit(
+            "postprocess_start",
+            {"model": post_model, "base_url": str(getattr(post_client, "base_url", ""))},
+        )
+    t_post = time.perf_counter()
+    try:
+        post = postprocess_markdown(
+            fenced_md,
+            post_client,
+            post_model,
+            post_prompt,
+            timeout=post_timeout,
+            raise_on_error=raise_on_post_error,
+        )
+    except Exception as exc:  # noqa: BLE001
+        stats["post_error"] = str(exc)
+        if emit:
+            emit("post_error", {"error": str(exc)})
+        logger.warning("postprocess failed: %s", exc)
+        if raise_on_post_error:
+            raise
+        post = fenced_md
+    stats["post_ms"] = stats.get("post_ms", 0) + (time.perf_counter() - t_post) * 1000
+    post = merge_python_fences(post)
+    if emit:
+        emit(
+            "summary",
+            {
+                "images": int(stats.get("images", 0)),
+                "image_ms": int(stats.get("image_time", 0) * 1000),
+                "post_ms": int(stats.get("post_ms", 0)),
+            },
+        )
     # 如果有图片但整理后丢失“图像内容”，回退未整理版本，避免结果缺失
     if stats.get("images", 0) and "图像内容" not in post:
         logger.warning("postprocess dropped image descriptions, falling back to fenced_md")
         post = fenced_md
     logger.info("docx_to_markdown done: images=%s, md_len=%s", int(stats.get("images", 0)), len(post))
-    return post
+    return post, fenced_md, stats
 
 
 @app.post("/convert")
@@ -390,6 +478,12 @@ async def convert_docx(
     api_base: Optional[str] = Form(None),
     api_key: Optional[str] = Form(None),
     vision_model: Optional[str] = Form(None),
+    image_api_base: Optional[str] = Form(None),
+    image_api_key: Optional[str] = Form(None),
+    image_model: Optional[str] = Form(None),
+    post_api_base: Optional[str] = Form(None),
+    post_api_key: Optional[str] = Form(None),
+    post_model: Optional[str] = Form(None),
     image_prompt: Optional[str] = Form(None),
     postprocess_prompt: Optional[str] = Form(None),
 ):
@@ -404,18 +498,35 @@ async def convert_docx(
     logger.info("开始解析 docx: name=%s size=%s bytes", file.filename, len(content))
 
     # 构建本次请求使用的 client / 配置
-    client_runtime = build_client(api_key=api_key, base_url=api_base)
-    vision_model_runtime = vision_model or settings.vision_model
+    vision_base = normalize_url(image_api_base or api_base, "图像解析 Base URL", allow_empty=False)
+    post_base = normalize_url(post_api_base or api_base, "Markdown 整理 Base URL", allow_empty=False)
+    vision_key = image_api_key or api_key
+    post_key = post_api_key or api_key
+    vision_model_runtime = (image_model or vision_model or "").strip()
+    post_model_runtime = (post_model or "").strip()
+
+    if not vision_model_runtime:
+        raise HTTPException(status_code=400, detail="图像解析模型不可为空")
+    if not post_model_runtime:
+        raise HTTPException(status_code=400, detail="Markdown 整理模型不可为空")
+
+    vision_client = build_client(api_key=vision_key, base_url=vision_base, timeout=settings.request_timeout)
+    post_client = build_client(api_key=post_key, base_url=post_base, timeout=settings.postprocess_timeout)
+
     prompt_runtime = image_prompt or settings.image_prompt
     postprocess_runtime = postprocess_prompt or settings.postprocess_prompt
 
     try:
-        markdown = docx_to_markdown(
+        markdown, raw_markdown, _stats = docx_to_markdown(
             tmp_path,
-            client_runtime,
+            vision_client,
             vision_model_runtime,
             prompt_runtime,
+            post_client,
+            post_model_runtime,
             postprocess_runtime,
+            raise_on_post_error=True,
+            post_timeout=settings.postprocess_timeout,
         )
     except Exception as exc:  # noqa: BLE001
         logger.exception("解析失败: %s", file.filename)
@@ -428,7 +539,7 @@ async def convert_docx(
 
     logger.info("解析完成 docx: name=%s length=%s chars", file.filename, len(markdown))
 
-    return {"markdown": markdown}
+    return {"markdown": markdown, "raw_markdown": raw_markdown}
 
 
 @app.get("/health")
@@ -447,6 +558,12 @@ async def convert_stream(
     api_base: Optional[str] = Form(None),
     api_key: Optional[str] = Form(None),
     vision_model: Optional[str] = Form(None),
+    image_api_base: Optional[str] = Form(None),
+    image_api_key: Optional[str] = Form(None),
+    image_model: Optional[str] = Form(None),
+    post_api_base: Optional[str] = Form(None),
+    post_api_key: Optional[str] = Form(None),
+    post_model: Optional[str] = Form(None),
     image_prompt: Optional[str] = Form(None),
     postprocess_prompt: Optional[str] = Form(None),
 ):
@@ -463,8 +580,21 @@ async def convert_stream(
             tmp.write(content_bytes)
             tmp_path = tmp.name
 
-        client_runtime = build_client(api_key=api_key, base_url=api_base)
-        vision_model_runtime = vision_model or settings.vision_model
+        vision_base = normalize_url(image_api_base or api_base, "图像解析 Base URL", allow_empty=False)
+        post_base = normalize_url(post_api_base or api_base, "Markdown 整理 Base URL", allow_empty=False)
+        vision_key = image_api_key or api_key
+        post_key = post_api_key or api_key
+        vision_model_runtime = (image_model or vision_model or "").strip()
+        post_model_runtime = (post_model or "").strip()
+
+        if not vision_model_runtime:
+            raise HTTPException(status_code=400, detail="图像解析模型不可为空")
+        if not post_model_runtime:
+            raise HTTPException(status_code=400, detail="Markdown 整理模型不可为空")
+
+        vision_client = build_client(api_key=vision_key, base_url=vision_base, timeout=settings.request_timeout)
+        post_client = build_client(api_key=post_key, base_url=post_base, timeout=settings.postprocess_timeout)
+
         prompt_runtime = image_prompt or settings.image_prompt
         postprocess_runtime = postprocess_prompt or settings.postprocess_prompt
         q: "asyncio.Queue[str]" = asyncio.Queue()
@@ -475,23 +605,33 @@ async def convert_stream(
 
         async def worker():
             try:
-                md = await asyncio.to_thread(
+                result = await asyncio.to_thread(
                     docx_to_markdown,
                     tmp_path,
-                    client_runtime,
+                    vision_client,
                     vision_model_runtime,
                     prompt_runtime,
+                    post_client,
+                    post_model_runtime,
                     postprocess_runtime,
                     emit,
+                    settings.postprocess_timeout,
+                    True,
                 )
+                final_md, raw_md, stats = result
                 t_end = time.perf_counter()
                 await q.put(
                     sse_event(
                         "done",
                         {
-                            "markdown": md,
-                            "images": md.count("图像内容"),
-                            "timing_ms": {"total": int((t_end - t0) * 1000)},
+                            "markdown": final_md,
+                            "raw_markdown": raw_md,
+                            "images": final_md.count("图像内容"),
+                            "timing_ms": {
+                                "total": int((t_end - t0) * 1000),
+                                "post_ms": int(stats.get("post_ms", 0)),
+                                "image_ms": int(stats.get("image_time", 0) * 1000),
+                            },
                         },
                     )
                 )
@@ -509,7 +649,7 @@ async def convert_stream(
             {
                 "stage": "start",
                 "filename": file.filename,
-                "base_url": str(api_base or settings.openai_base_url),
+                "base_url": str(vision_base or settings.openai_base_url),
                 "model": vision_model_runtime,
             },
         )
