@@ -89,56 +89,18 @@ export default function App() {
       if (config.imagePrompt) formData.append('image_prompt', config.imagePrompt)
       if (config.postprocessPrompt) formData.append('postprocess_prompt', config.postprocessPrompt)
 
-      const response = await fetch(`${DEFAULT_BACKEND_URL}/convert/stream`, {
+      const response = await fetch(`${DEFAULT_BACKEND_URL}/convert`, {
         method: 'POST',
         body: formData,
       })
-      if (!response.ok || !response.body) {
+      if (!response.ok) {
         const payload = await response.json().catch(() => ({}))
         throw new Error(payload.detail || '转换失败')
       }
-
-      const reader = response.body.getReader()
-      const decoder = new TextDecoder()
-      let buffer = ''
-      const handleBlock = (block) => {
-        if (!block.trim()) return
-        let ev = 'message'
-        let dataStr = ''
-        block.split('\n').forEach((line) => {
-          if (line.startsWith('event:')) ev = line.replace('event:', '').trim()
-          if (line.startsWith('data:')) dataStr += line.replace('data:', '').trim()
-        })
-        if (!dataStr) return
-        const data = JSON.parse(dataStr)
-        if (ev === 'progress') {
-          appendLog(`阶段: ${data.stage}${data.filename ? ' · ' + data.filename : ''}`)
-        } else if (ev === 'image_done') {
-          appendLog(`图片处理完成 ${data.embed || ''} · ${data.ms}ms`)
-        } else if (ev === 'summary') {
-          appendLog(`图片总数 ${data.images || 0} · 总耗时 ${data.image_ms || 0}ms`)
-        } else if (ev === 'done') {
-          setMarkdown(data.markdown || '')
-          setRenderedHtml(marked.parse(data.markdown || ''))
-          appendLog(
-            `完成 · 总耗时 ${data.timing_ms?.total || '-'}ms · 格式化耗时 ${data.timing_ms?.parse_post || '-'}ms`,
-          )
-        } else if (ev === 'error') {
-          throw new Error(data.detail || '转换失败')
-        }
-      }
-
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-        buffer += decoder.decode(value, { stream: true })
-        let idx
-        while ((idx = buffer.indexOf('\n\n')) >= 0) {
-          const block = buffer.slice(0, idx)
-          buffer = buffer.slice(idx + 2)
-          handleBlock(block)
-        }
-      }
+      const payload = await response.json()
+      setMarkdown(payload.markdown || '')
+      setRenderedHtml(marked.parse(payload.markdown || ''))
+      appendLog('完成')
     } catch (err) {
       setError(err.message || '服务异常')
     } finally {

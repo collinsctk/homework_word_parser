@@ -16,9 +16,9 @@ from docx.oxml.table import CT_Tbl
 from docx.oxml.text.paragraph import CT_P
 from docx.table import Table, _Cell
 from docx.text.paragraph import Paragraph
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import StreamingResponse, JSONResponse
 from openai import OpenAI
 from pydantic import BaseModel
 
@@ -377,6 +377,11 @@ def docx_to_markdown(
     post = postprocess_markdown(fenced_md, client, vision_model, post_prompt)
     if emit:
         emit("summary", {"images": int(stats.get("images", 0)), "image_ms": int(stats.get("image_time", 0) * 1000)})
+    # 如果有图片但整理后丢失“图像内容”，回退未整理版本，避免结果缺失
+    if stats.get("images", 0) and "图像内容" not in post:
+        logger.warning("postprocess dropped image descriptions, falling back to fenced_md")
+        post = fenced_md
+    logger.info("docx_to_markdown done: images=%s, md_len=%s", int(stats.get("images", 0)), len(post))
     return post
 
 
@@ -438,6 +443,7 @@ def sse_event(event: str, data: Dict) -> str:
 
 @app.post("/convert/stream")
 async def convert_stream(
+    request: Request,
     file: UploadFile = File(...),
     api_base: Optional[str] = Form(None),
     api_key: Optional[str] = Form(None),
@@ -449,6 +455,88 @@ async def convert_stream(
         raise HTTPException(status_code=400, detail="仅支持 .docx 文件")
 
     content_bytes = await file.read()
+    logger.info("SSE convert start: name=%s size=%s bytes", file.filename, len(content_bytes))
+
+    # 若是 SSE，返回简化的流式；否则同步 JSON
+    is_sse = "text/event-stream" in request.headers.get("accept", "")
+
+    if not is_sse:
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".docx") as tmp:
+            tmp.write(content_bytes)
+            tmp_path = tmp.name
+        try:
+            client_runtime = build_client(api_key=api_key, base_url=api_base)
+            vision_model_runtime = vision_model or settings.vision_model
+            prompt_runtime = image_prompt or settings.image_prompt
+            postprocess_runtime = postprocess_prompt or settings.postprocess_prompt
+            md = docx_to_markdown(
+                tmp_path,
+                client_runtime,
+                vision_model_runtime,
+                prompt_runtime,
+                postprocess_runtime,
+                emit=None,
+            )
+            img_count = md.count("图像内容")
+            logger.info("convert sync done: name=%s len=%s images=%s", file.filename, len(md), img_count)
+            return JSONResponse({"markdown": md, "images": img_count})
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("convert stream(sync) failed")
+            raise HTTPException(status_code=500, detail=f"解析失败: {exc}") from exc
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    async def sse_gen():
+        t0 = time.perf_counter()
+        with tempfile.NamedTemporaryFile(delete=False, suffix=".docx") as tmp:
+            tmp.write(content_bytes)
+            tmp_path = tmp.name
+        yield sse_event(
+            "progress",
+            {
+                "stage": "start",
+                "filename": file.filename,
+                "base_url": str(api_base or settings.openai_base_url),
+                "model": vision_model or settings.vision_model,
+            },
+        )
+        try:
+            client_runtime = build_client(api_key=api_key, base_url=api_base)
+            vision_model_runtime = vision_model or settings.vision_model
+            prompt_runtime = image_prompt or settings.image_prompt
+            postprocess_runtime = postprocess_prompt or settings.postprocess_prompt
+            md = docx_to_markdown(
+                tmp_path,
+                client_runtime,
+                vision_model_runtime,
+                prompt_runtime,
+                postprocess_runtime,
+                emit=None,
+            )
+            img_count = md.count("图像内容")
+            yield sse_event("summary", {"images": img_count})
+            t_end = time.perf_counter()
+            yield sse_event(
+                "done",
+                {
+                    "markdown": md,
+                    "images": img_count,
+                    "timing_ms": {"total": int((t_end - t0) * 1000)},
+                },
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("convert stream(sse) failed")
+            yield sse_event("error", {"detail": str(exc)})
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+    return StreamingResponse(sse_gen(), media_type="text/event-stream")
 
     async def event_gen():
         t0 = time.perf_counter()
@@ -466,7 +554,15 @@ async def convert_stream(
             q.put(sse_event(ev, payload))
 
         try:
-            yield sse_event("progress", {"stage": "start", "filename": file.filename})
+            yield sse_event(
+                "progress",
+                {
+                    "stage": "start",
+                    "filename": file.filename,
+                    "base_url": str(getattr(client_runtime, "base_url", "")),
+                    "model": vision_model_runtime,
+                },
+            )
             t_parse = time.perf_counter()
             loop = asyncio.get_event_loop()
             future = loop.run_in_executor(
@@ -493,6 +589,11 @@ async def convert_stream(
                         yield sse_event("heartbeat", {})
                         last_emit = now
                     continue
+            if future.exception():
+                err = future.exception()
+                logger.exception("docx_to_markdown failed: %s", err)
+                yield sse_event("error", {"detail": str(err)})
+                return
             markdown = await future
             while not q.empty():
                 yield q.get()
