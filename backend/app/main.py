@@ -752,12 +752,18 @@ async def convert_stream(
                 except OSError:
                     pass
 
+        # 敏感信息打码
+        safe_vision_base = str(vision_base or settings.openai_base_url)
+        if "api_key" in safe_vision_base: 
+             # 简单的防守，防止 URL 里直接带 key 的情况被打印
+             safe_vision_base = re.sub(r'key=[^&]+', 'key=***', safe_vision_base)
+
         yield sse_event(
             "progress",
             {
                 "stage": "start",
                 "filename": file.filename,
-                "base_url": str(vision_base or settings.openai_base_url),
+                "base_url": safe_vision_base,
                 "model": vision_model_runtime,
             },
         )
