@@ -4,10 +4,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
 WORKDIR /app
-COPY backend/requirements.txt ./
+COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY backend/app ./app
+COPY app ./app
 
 ENV OPENAI_BASE_URL=http://host.docker.internal:9090/v1
 ENV OPENAI_API_KEY=EMPTY

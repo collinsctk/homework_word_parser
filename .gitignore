@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+.env
+
+# Node/Vite
+frontend/node_modules/
+frontend/dist/
+npm-debug.log
+
+# Misc
+.DS_Store
