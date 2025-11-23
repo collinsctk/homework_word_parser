@@ -3,7 +3,6 @@ import base64
 import json
 import logging
 import os
-import queue
 import re
 import tempfile
 import time
@@ -457,88 +456,8 @@ async def convert_stream(
     content_bytes = await file.read()
     logger.info("SSE convert start: name=%s size=%s bytes", file.filename, len(content_bytes))
 
-    # 若是 SSE，返回简化的流式；否则同步 JSON
-    is_sse = "text/event-stream" in request.headers.get("accept", "")
-
-    if not is_sse:
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".docx") as tmp:
-            tmp.write(content_bytes)
-            tmp_path = tmp.name
-        try:
-            client_runtime = build_client(api_key=api_key, base_url=api_base)
-            vision_model_runtime = vision_model or settings.vision_model
-            prompt_runtime = image_prompt or settings.image_prompt
-            postprocess_runtime = postprocess_prompt or settings.postprocess_prompt
-            md = docx_to_markdown(
-                tmp_path,
-                client_runtime,
-                vision_model_runtime,
-                prompt_runtime,
-                postprocess_runtime,
-                emit=None,
-            )
-            img_count = md.count("图像内容")
-            logger.info("convert sync done: name=%s len=%s images=%s", file.filename, len(md), img_count)
-            return JSONResponse({"markdown": md, "images": img_count})
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("convert stream(sync) failed")
-            raise HTTPException(status_code=500, detail=f"解析失败: {exc}") from exc
-        finally:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-
+    # SSE 流式：后台线程执行，前端实时事件；若前端不是 SSE 接受，也依然能读到事件文本
     async def sse_gen():
-        t0 = time.perf_counter()
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".docx") as tmp:
-            tmp.write(content_bytes)
-            tmp_path = tmp.name
-        yield sse_event(
-            "progress",
-            {
-                "stage": "start",
-                "filename": file.filename,
-                "base_url": str(api_base or settings.openai_base_url),
-                "model": vision_model or settings.vision_model,
-            },
-        )
-        try:
-            client_runtime = build_client(api_key=api_key, base_url=api_base)
-            vision_model_runtime = vision_model or settings.vision_model
-            prompt_runtime = image_prompt or settings.image_prompt
-            postprocess_runtime = postprocess_prompt or settings.postprocess_prompt
-            md = docx_to_markdown(
-                tmp_path,
-                client_runtime,
-                vision_model_runtime,
-                prompt_runtime,
-                postprocess_runtime,
-                emit=None,
-            )
-            img_count = md.count("图像内容")
-            yield sse_event("summary", {"images": img_count})
-            t_end = time.perf_counter()
-            yield sse_event(
-                "done",
-                {
-                    "markdown": md,
-                    "images": img_count,
-                    "timing_ms": {"total": int((t_end - t0) * 1000)},
-                },
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("convert stream(sse) failed")
-            yield sse_event("error", {"detail": str(exc)})
-        finally:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
-
-    return StreamingResponse(sse_gen(), media_type="text/event-stream")
-
-    async def event_gen():
         t0 = time.perf_counter()
         with tempfile.NamedTemporaryFile(delete=False, suffix=".docx") as tmp:
             tmp.write(content_bytes)
@@ -548,73 +467,71 @@ async def convert_stream(
         vision_model_runtime = vision_model or settings.vision_model
         prompt_runtime = image_prompt or settings.image_prompt
         postprocess_runtime = postprocess_prompt or settings.postprocess_prompt
-        q: "queue.Queue[str]" = queue.Queue()
+        q: "asyncio.Queue[str]" = asyncio.Queue()
+        loop = asyncio.get_running_loop()
 
         def emit(ev: str, payload: Dict):
-            q.put(sse_event(ev, payload))
+            loop.call_soon_threadsafe(q.put_nowait, sse_event(ev, payload))
 
-        try:
-            yield sse_event(
-                "progress",
-                {
-                    "stage": "start",
-                    "filename": file.filename,
-                    "base_url": str(getattr(client_runtime, "base_url", "")),
-                    "model": vision_model_runtime,
-                },
-            )
-            t_parse = time.perf_counter()
-            loop = asyncio.get_event_loop()
-            future = loop.run_in_executor(
-                None,
-                docx_to_markdown,
-                tmp_path,
-                client_runtime,
-                vision_model_runtime,
-                prompt_runtime,
-                postprocess_runtime,
-                emit,
-            )
-            last_emit = time.perf_counter()
-            while True:
-                try:
-                    ev = q.get(timeout=0.05)
-                    yield ev
-                    last_emit = time.perf_counter()
-                except queue.Empty:
-                    if future.done():
-                        break
-                    now = time.perf_counter()
-                    if now - last_emit > 2:
-                        yield sse_event("heartbeat", {})
-                        last_emit = now
-                    continue
-            if future.exception():
-                err = future.exception()
-                logger.exception("docx_to_markdown failed: %s", err)
-                yield sse_event("error", {"detail": str(err)})
-                return
-            markdown = await future
-            while not q.empty():
-                yield q.get()
-            t_end = time.perf_counter()
-            yield sse_event(
-                "done",
-                {
-                    "markdown": markdown,
-                    "timing_ms": {
-                        "total": int((t_end - t0) * 1000),
-                        "parse_post": int((t_end - t_parse) * 1000),
-                    },
-                },
-            )
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("流式转换失败")
-            yield sse_event("error", {"detail": str(exc)})
-        finally:
+        async def worker():
             try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+                md = await asyncio.to_thread(
+                    docx_to_markdown,
+                    tmp_path,
+                    client_runtime,
+                    vision_model_runtime,
+                    prompt_runtime,
+                    postprocess_runtime,
+                    emit,
+                )
+                t_end = time.perf_counter()
+                await q.put(
+                    sse_event(
+                        "done",
+                        {
+                            "markdown": md,
+                            "images": md.count("图像内容"),
+                            "timing_ms": {"total": int((t_end - t0) * 1000)},
+                        },
+                    )
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("convert stream(sse) failed")
+                await q.put(sse_event("error", {"detail": str(exc)}))
+            finally:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
 
-    return StreamingResponse(event_gen(), media_type="text/event-stream")
+        yield sse_event(
+            "progress",
+            {
+                "stage": "start",
+                "filename": file.filename,
+                "base_url": str(api_base or settings.openai_base_url),
+                "model": vision_model_runtime,
+            },
+        )
+        task = asyncio.create_task(worker())
+        last_emit = time.perf_counter()
+        while True:
+            try:
+                ev = await asyncio.wait_for(q.get(), timeout=2)
+                yield ev
+                last_emit = time.perf_counter()
+                if ev.startswith("event: done") or ev.startswith("event: error"):
+                    break
+            except asyncio.TimeoutError:
+                # 保活
+                yield sse_event("heartbeat", {})
+                # 如果任务已结束且队列为空，退出
+                if task.done() and q.empty():
+                    break
+                # 避免无限等待
+                if task.done():
+                    break
+
+        await task
+
+    return StreamingResponse(sse_gen(), media_type="text/event-stream")

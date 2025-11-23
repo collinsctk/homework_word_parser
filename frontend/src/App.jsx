@@ -1,6 +1,4 @@
 import React, { useMemo, useState } from 'react'
-import ReactMarkdown from 'react-markdown'
-import remarkGfm from 'remark-gfm'
 import { marked } from 'marked'
 
 // 默认后台转换接口（同源反代），默认 LLM Base URL（OpenAI Chat Completions 兼容）
@@ -89,20 +87,86 @@ export default function App() {
       if (config.imagePrompt) formData.append('image_prompt', config.imagePrompt)
       if (config.postprocessPrompt) formData.append('postprocess_prompt', config.postprocessPrompt)
 
-      const response = await fetch(`${DEFAULT_BACKEND_URL}/convert`, {
+      const response = await fetch(`${DEFAULT_BACKEND_URL}/convert/stream`, {
         method: 'POST',
         body: formData,
+        headers: { Accept: 'text/event-stream' },
+        cache: 'no-store',
       })
-      if (!response.ok) {
+      if (!response.ok || !response.body) {
         const payload = await response.json().catch(() => ({}))
         throw new Error(payload.detail || '转换失败')
       }
-      const payload = await response.json()
-      setMarkdown(payload.markdown || '')
-      setRenderedHtml(marked.parse(payload.markdown || ''))
-      appendLog('完成')
+
+      appendLog('流式连接已建立，等待事件…')
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder('utf-8')
+      let buffer = ''
+
+      const handleEvent = (raw) => {
+        if (!raw.trim()) return
+        const lines = raw.split('\n')
+        let eventName = 'message'
+        let dataText = ''
+        for (const line of lines) {
+          if (line.startsWith('event:')) eventName = line.replace('event:', '').trim()
+          if (line.startsWith('data:')) dataText += line.replace('data:', '').trim()
+        }
+        if (!dataText) return
+        let payload
+        try {
+          payload = JSON.parse(dataText)
+        } catch (err) {
+          appendLog(`事件解析失败: ${eventName}`)
+          return
+        }
+
+        switch (eventName) {
+          case 'progress':
+            appendLog(`开始解析：${payload.filename || ''} ${payload.model ? `| 模型 ${payload.model}` : ''}`)
+            break
+          case 'image_done':
+            appendLog(`图像完成 #${payload.embed || ''} · ${payload.ms || 0}ms`)
+            break
+          case 'image_error':
+            appendLog(`图像失败 #${payload.embed || ''} · ${payload.error || ''}`)
+            break
+          case 'summary':
+            appendLog(`总结：图片 ${payload.images ?? '?'} 张，耗时 ${payload.image_ms ?? 0} ms`)
+            break
+          case 'done':
+            appendLog(
+              `解析完成：图片 ${payload.images ?? '?'} 张，总耗时 ${payload.timing_ms?.total ?? '?'} ms`
+            )
+            setMarkdown(payload.markdown || '')
+            setRenderedHtml(marked.parse(payload.markdown || ''))
+            setLoading(false)
+            break
+          case 'error':
+            setError(payload.detail || '转换失败')
+            appendLog(`失败：${payload.detail || '未知错误'}`)
+            setLoading(false)
+            break
+          default:
+            break
+        }
+      }
+
+      while (true) {
+        const { value, done } = await reader.read()
+        if (done) break
+        buffer += decoder.decode(value, { stream: true })
+        let boundary
+        while ((boundary = buffer.indexOf('\n\n')) !== -1) {
+          const chunk = buffer.slice(0, boundary)
+          buffer = buffer.slice(boundary + 2)
+          handleEvent(chunk)
+        }
+      }
+      if (buffer.trim()) handleEvent(buffer)
     } catch (err) {
       setError(err.message || '服务异常')
+      appendLog(err.message || '服务异常')
     } finally {
       setLoading(false)
     }
@@ -164,7 +228,10 @@ export default function App() {
                     llmBaseUrl: DEFAULT_LLM_BASE,
                     apiKey: '',
                     model: 'qwen2-vl-7b-instruct-gptq-int4',
-                    imagePrompt: '请描述这张图片的主要内容，并提取其中可见文字。简洁回答。',
+                    imagePrompt:
+                      '这是一份Python作业中键入的图片。\n1. 如果有Python代码，务必精确提取代码内容，并用如下markdown格式返回代码：\n```python\n<提取的代码内容>\n```\n2. 如果图片是执行效果，请用文字精确描述图片，为作业判断提供依据。',
+                    postprocessPrompt:
+                      '最后整理 markdown 格式，不改动任何内容，仅做格式规范和代码块整洁。规则：1) 保持语义和顺序；2) 修正 Markdown 标题/列表/表格；3) 代码块按语言加围栏：Python 用 ```python```，HTML 用 ```html```，其他用 ```text```；4) 认真判断代码段边界，不要因为单个空行就结束代码块；结合上下文成段；5) 不修改代码内容；6) 保留图片描述；7) 输出纯 Markdown。',
                   })
                 }
               >
