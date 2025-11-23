@@ -1,0 +1,23 @@
+version: '3.8'
+
+services:
+  api:
+    build: ./backend
+    ports:
+      - "8000:8000"
+    environment:
+      OPENAI_BASE_URL: http://host.docker.internal:9090/v1
+      OPENAI_API_KEY: EMPTY
+      VISION_MODEL: qwen2-vl-7b-instruct-gptq-int4
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  web:
+    build:
+      context: ./frontend
+      args:
+        VITE_API_BASE: http://localhost:8000
+    ports:
+      - "8088:80"
+    depends_on:
+      - api

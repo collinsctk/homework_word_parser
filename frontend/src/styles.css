@@ -1,0 +1,200 @@
+:root {
+  --bg: #06080f;
+  --card: rgba(255, 255, 255, 0.06);
+  --glass: rgba(255, 255, 255, 0.08);
+  --text: #e9ecf5;
+  --muted: #a9b0c6;
+  --accent: #4ade80;
+  --accent-2: #67e8f9;
+  --border: rgba(255, 255, 255, 0.12);
+  font-family: 'Space Grotesk', 'Segoe UI', sans-serif;
+  color: var(--text);
+  background: radial-gradient(120% 120% at 10% 20%, rgba(103, 232, 249, 0.15), transparent),
+              radial-gradient(100% 90% at 80% 10%, rgba(74, 222, 128, 0.18), transparent),
+              #05060b;
+  min-height: 100vh;
+}
+
+* { box-sizing: border-box; }
+
+body { margin: 0; }
+
+.page {
+  padding: 48px min(7vw, 72px) 64px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 24px;
+  max-width: 1200px;
+  margin: 0 auto;
+}
+
+.hero {
+  position: relative;
+  padding: 28px;
+  background: linear-gradient(145deg, rgba(255, 255, 255, 0.06), rgba(255, 255, 255, 0.02));
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  overflow: hidden;
+  backdrop-filter: blur(10px);
+  box-shadow: 0 18px 60px rgba(0, 0, 0, 0.35);
+}
+
+.hero::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  background: radial-gradient(120% 60% at 70% 20%, rgba(103, 232, 249, 0.25), transparent),
+              radial-gradient(90% 50% at 30% 50%, rgba(74, 222, 128, 0.2), transparent);
+  opacity: 0.7;
+  pointer-events: none;
+}
+
+.hero h1 {
+  margin: 8px 0 12px;
+  font-size: clamp(28px, 4vw, 38px);
+  letter-spacing: -0.02em;
+}
+
+.eyebrow {
+  text-transform: uppercase;
+  letter-spacing: 0.2em;
+  font-size: 12px;
+  color: var(--accent-2);
+  margin: 0;
+}
+
+.sub {
+  margin: 0;
+  color: var(--muted);
+  max-width: 640px;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 18px;
+  align-items: center;
+}
+
+.upload {
+  border: 1px dashed var(--border);
+  background: var(--glass);
+  color: var(--text);
+  padding: 12px 16px;
+  border-radius: 14px;
+  cursor: pointer;
+  transition: border 0.2s ease, background 0.2s ease;
+}
+
+.upload:hover { border-color: var(--accent-2); }
+
+.upload input { display: none; }
+
+.primary {
+  border: none;
+  background: linear-gradient(120deg, var(--accent), var(--accent-2));
+  color: #041014;
+  font-weight: 600;
+  padding: 12px 18px;
+  border-radius: 14px;
+  cursor: pointer;
+  box-shadow: 0 10px 30px rgba(103, 232, 249, 0.35);
+}
+
+.primary:disabled { opacity: 0.7; cursor: progress; }
+
+.error { color: #fda4af; margin-top: 8px; }
+
+.tag {
+  position: absolute;
+  right: 18px;
+  bottom: 18px;
+  font-size: 12px;
+  color: var(--muted);
+  border: 1px solid var(--border);
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.panel {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 20px;
+  padding: 20px;
+  backdrop-filter: blur(6px);
+}
+
+.panel-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 12px;
+}
+
+.panel-actions button {
+  background: none;
+  border: 1px solid var(--border);
+  color: var(--text);
+  padding: 10px 14px;
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+.panel-actions button:disabled { opacity: 0.5; cursor: not-allowed; }
+
+.preview {
+  margin-top: 16px;
+  padding: 16px;
+  min-height: 260px;
+  background: rgba(0, 0, 0, 0.2);
+  border: 1px dashed var(--border);
+  border-radius: 14px;
+  overflow: auto;
+}
+
+.hint { color: var(--muted); }
+
+.markdown-body {
+  line-height: 1.7;
+  color: var(--text);
+}
+
+.markdown-body h1, .markdown-body h2, .markdown-body h3,
+.markdown-body h4, .markdown-body h5, .markdown-body h6 {
+  margin: 14px 0 10px;
+}
+
+.markdown-body p { margin: 10px 0; }
+
+.markdown-body blockquote {
+  border-left: 3px solid var(--accent-2);
+  padding-left: 10px;
+  color: var(--muted);
+}
+
+.markdown-body code {
+  background: rgba(255, 255, 255, 0.08);
+  padding: 2px 6px;
+  border-radius: 6px;
+}
+
+.markdown-body table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+.markdown-body th, .markdown-body td {
+  border: 1px solid var(--border);
+  padding: 8px;
+}
+
+@media (max-width: 720px) {
+  .page { padding: 28px 18px; }
+  .panel-header { flex-direction: column; align-items: flex-start; }
+  .actions { flex-direction: column; align-items: flex-start; }
+}
